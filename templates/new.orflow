@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "id": "",
+  "name": "新流程",
+  "description": "",
+  "nodes": [
+    {
+      "id": "commander",
+      "type": "commander",
+      "name": "指挥官",
+      "description": "统筹全局：拆解目标、按图派活、汇总结果。",
+      "agent": "claude",
+      "x": 80,
+      "y": 200
+    }
+  ],
+  "edges": []
+}

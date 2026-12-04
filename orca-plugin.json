@@ -1,0 +1,80 @@
+{
+  "manifestVersion": 2,
+  "id": "orflow",
+  "name": "orflow",
+  "version": "0.1.0",
+  "description": "在画布上编排 agent 团队：节点、单向/双向箭头、判断、循环、关卡，由指挥官 agent 按图派活，插件强制执行规则。",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker/main.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "runs",
+        "title": "orflow 运行",
+        "icon": "blocks",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "canvas",
+        "title": "orflow 画布",
+        "extensions": [".orflow"],
+        "entry": "src/editor/main.ts",
+        "frame": "isolated"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "flow",
+        "title": "orflow 流程图",
+        "extension": ".orflow",
+        "template": "templates/new.orflow"
+      },
+      {
+        "id": "dev-team",
+        "title": "orflow 流程图：开发小队示例",
+        "extension": ".orflow",
+        "template": "templates/dev-team.orflow"
+      }
+    ],
+    "commands": [
+      {
+        "id": "orflow.status",
+        "title": "orflow: 查看运行状态",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "orflow",
+        "text": "orflow",
+        "icon": "blocks",
+        "tooltip": "orflow 运行状态",
+        "command": "orflow.status"
+      }
+    ],
+    "events": [
+      { "on": "agent.status.changed" }
+    ],
+    "hooks": [
+      { "event": "agent.tool.before" },
+      { "event": "agent.tool.after" },
+      { "event": "agent.prompt.before" }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "terminal:send" },
+    { "kind": "notifications:show" }
+  ]
+}
