@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "id": "",
+  "name": "开发小队",
+  "description": "规划 → 前后端并行（可互相沟通）→ 汇合 → Review，不通过就返工（最多 3 轮）→ 质量关卡 → 人工审批。",
+  "nodes": [
+    { "id": "commander", "type": "commander", "name": "指挥官", "description": "统筹全局：拆解目标、按图派活、读回报、做判断。", "agent": "claude", "x": 40, "y": 260 },
+    { "id": "planner", "type": "agent", "name": "规划", "description": "把目标拆成前端和后端两份可以并行的任务，约定接口。", "agent": "claude", "role": "你是技术负责人，只做设计和拆分，不写实现代码。", "output": "一份计划：接口约定、前端任务、后端任务、验收标准。", "workspace": "current", "x": 260, "y": 260 },
+    { "id": "fork", "type": "fork", "name": "并行分发", "description": "前后端同时开工。", "x": 480, "y": 260 },
+    { "id": "frontend", "type": "agent", "name": "前端", "description": "按计划实现前端部分。", "agent": "claude", "role": "你是前端工程师，只改前端代码。接口有疑问直接问后端。", "output": "改了哪些文件、怎么验证。", "workspace": "new-child", "x": 700, "y": 120 },
+    { "id": "backend", "type": "agent", "name": "后端", "description": "按计划实现后端部分。", "agent": "codex", "role": "你是后端工程师，只改后端代码。接口变动要通知前端。", "output": "改了哪些文件、怎么验证。", "workspace": "new-child", "x": 700, "y": 400 },
+    { "id": "join", "type": "gate", "preset": "join", "name": "汇合", "description": "前后端都完成才继续。", "mode": "all", "conditions": [], "x": 920, "y": 260 },
+    { "id": "reviewer", "type": "agent", "name": "Reviewer", "description": "审查前后端的改动。", "agent": "claude", "role": "你是代码审查者，只读不改。", "output": "结论：通过 / 不通过，以及必须修的问题清单。", "workspace": "current", "x": 1140, "y": 260 },
+    { "id": "review_ok", "type": "decision", "name": "Review 通过？", "description": "根据 Reviewer 的结论决定去向。", "question": "Reviewer 是否给出了「通过」？", "x": 1360, "y": 260 },
+    { "id": "fixer", "type": "agent", "name": "返工", "description": "按 Review 意见修复问题。", "agent": "claude", "role": "你负责修复 Review 指出的问题，不做额外改动。", "output": "逐条说明每个问题怎么修的。", "workspace": "current", "x": 1360, "y": 480 },
+    { "id": "quality", "type": "gate", "preset": "gate", "name": "质量关卡", "description": "测试必须全部通过。", "mode": "all", "conditions": [ { "kind": "evidence", "label": "测试全部通过（贴出测试命令和结果摘要）" } ], "x": 1580, "y": 260 },
+    { "id": "approval", "type": "gate", "preset": "approval", "name": "人工审批", "description": "最后由你确认是否收工。", "mode": "all", "conditions": [ { "kind": "human", "label": "我确认这次改动可以合并" } ], "x": 1800, "y": 260 }
+  ],
+  "edges": [
+    { "id": "e1", "from": "commander", "to": "planner", "kind": "assign" },
+    { "id": "e2", "from": "planner", "to": "fork", "kind": "assign" },
+    { "id": "e3", "from": "fork", "to": "frontend", "kind": "assign" },
+    { "id": "e4", "from": "fork", "to": "backend", "kind": "assign" },
+    { "id": "e5", "from": "frontend", "to": "backend", "kind": "duplex", "label": "接口对齐" },
+    { "id": "e6", "from": "frontend", "to": "join", "kind": "assign" },
+    { "id": "e7", "from": "backend", "to": "join", "kind": "assign" },
+    { "id": "e8", "from": "join", "to": "reviewer", "kind": "assign" },
+    { "id": "e9", "from": "reviewer", "to": "review_ok", "kind": "assign" },
+    { "id": "e10", "from": "review_ok", "to": "fixer", "kind": "assign", "branch": "否", "loop": { "max": 3, "exitWhen": "Reviewer 给出通过" } },
+    { "id": "e11", "from": "fixer", "to": "reviewer", "kind": "assign", "label": "再审", "loop": { "max": 3 } },
+    { "id": "e12", "from": "review_ok", "to": "quality", "kind": "assign", "branch": "是" },
+    { "id": "e13", "from": "quality", "to": "approval", "kind": "assign" }
+  ]
+}

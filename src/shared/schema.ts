@@ -1,6 +1,7 @@
 // The .orflow graph format, shared by the editor, the panel and the worker.
 // Pure TypeScript: no Orca or Node imports, so every surface can load it.
 
+/** Fallback only, for when Orca cannot tell which agents its new-tab menu offers. */
 export const AGENT_IDS = [
   'claude',
   'codex',
@@ -35,7 +36,10 @@ export type NodeBase = {
 export type CommanderNode = NodeBase & {
   type: 'commander'
   agent: string
+  /** Provider model id from `orca agent models`; empty means the agent's own default. */
   model?: string
+  /** Reasoning effort for `model`; only used together with a model. */
+  effort?: string
   instructions?: string
 }
 
@@ -44,6 +48,7 @@ export type AgentNode = NodeBase & {
   /** Empty until assigned: a node can be drawn first and given an agent later. */
   agent?: string
   model?: string
+  effort?: string
   role: string
   output: string
   workspace: WorkspaceMode
@@ -221,8 +226,14 @@ export function backEdges(graph: Graph): Edge[] {
   return back
 }
 
-export function validateGraph(graph: Graph): Issue[] {
+export type ValidateOptions = {
+  /** Agent ids Orca's new-tab menu offers; when given, nodes naming any other agent get a warning. */
+  installedAgents?: readonly string[]
+}
+
+export function validateGraph(graph: Graph, opts: ValidateOptions = {}): Issue[] {
   const issues: Issue[] = []
+  const installed = opts.installedAgents ? new Set(opts.installedAgents) : null
   const ids = new Set<string>()
   for (const n of graph.nodes) {
     if (ids.has(n.id)) issues.push({ level: 'error', message: `节点 id 重复：${n.id}`, nodeId: n.id })
@@ -290,6 +301,9 @@ export function validateGraph(graph: Graph): Issue[] {
 
   for (const n of graph.nodes) {
     const outs = graph.edges.filter((e) => e.from === n.id && e.kind === 'assign')
+    if ((n.type === 'agent' || n.type === 'commander') && n.agent && installed && !installed.has(n.agent)) {
+      issues.push({ level: 'warning', message: `${displayName(n)} 的代理 ${n.agent} 不在 Orca 新标签页中可选的代理里`, nodeId: n.id })
+    }
     if (n.type === 'agent') {
       if (!n.agent) issues.push({ level: 'warning', message: `${displayName(n)} 还没有指定代理`, nodeId: n.id })
       if (!n.name.trim()) issues.push({ level: 'warning', message: '有 Agent 节点没有名称', nodeId: n.id })

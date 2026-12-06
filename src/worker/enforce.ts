@@ -163,6 +163,16 @@ export function decideToolCall(command: string, terminalId: string | undefined, 
       if (node.type === 'agent' && node.agent && agent && agent !== node.agent) {
         return { deny: `${displayName(node)} 在图里指定的代理是 ${node.agent}，不是 ${agent}。`, notes }
       }
+      if (node.type === 'agent' && node.model) {
+        const model = str(call.flags['--model'])
+        if (model !== node.model) {
+          return { deny: `${displayName(node)} 在图里指定的模型是 ${node.model}，派活命令要带 --model ${node.model}${model ? `（不是 ${model}）` : ''}。`, notes }
+        }
+        const effort = str(call.flags['--effort'])
+        if (node.effort && effort !== node.effort) {
+          return { deny: `${displayName(node)} 在图里指定的推理强度是 ${node.effort}，派活命令要带 --effort ${node.effort}${effort ? `（不是 ${effort}）` : ''}。`, notes }
+        }
+      }
       const dispatcher = src && src.runId === run.id ? src.nodeId : null
       const verdict = checkDispatch(run, who.nodeId, dispatcher)
       if (!verdict.ok) return { deny: `[orflow] ${verdict.reason}`, notes }

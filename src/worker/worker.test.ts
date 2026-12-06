@@ -3,10 +3,72 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { createRun } from '../shared/engine'
+import { parseGraph } from '../shared/schema'
+import { parseInstalled, parseModels, resolveOrcaCli } from './catalog'
 import { decideToolCall, dispatchIdFrom, parseOrchestrationCalls, tokenize } from './enforce'
 import * as main from './main'
 
 const template = fs.readFileSync(new URL('../../templates/dev-team.orflow', import.meta.url), 'utf8')
+
+/** A stand-in `orca` CLI: answers agent installed / models / launch and logs every call. */
+const FAKE_ORCA = `#!/usr/bin/env node
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+if (process.env.ORFLOW_FAKE_LOG) fs.appendFileSync(process.env.ORFLOW_FAKE_LOG, JSON.stringify(args) + '\\n')
+const flag = (name) => args[args.indexOf(name) + 1]
+let reply = { ok: false, error: { code: 'unknown', message: 'unexpected call' } }
+if (args[1] === 'installed') {
+  reply = { ok: true, result: { agents: [{ id: 'claude', name: 'Claude', default: false }, { id: 'codex', name: 'Codex', default: true }] } }
+} else if (args[1] === 'models' && flag('--agent') === 'claude') {
+  reply = { ok: true, result: { models: [
+    { id: 'claude-opus-5-5', label: 'Opus 5.5', isDefault: true, efforts: [{ value: 'high', label: 'High' }], defaultEffort: 'high' },
+    { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5', description: 'fast', isDefault: false, efforts: [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }] }
+  ] } }
+} else if (args[1] === 'models') {
+  reply = { ok: false, error: { code: 'capability_unsupported', message: 'Agent ' + flag('--agent') + ' does not support --model at launch.' } }
+} else if (args[1] === 'launch') {
+  reply = { ok: true, result: { outcome: { kind: 'terminal', handle: 't-cli' } } }
+}
+process.stdout.write(JSON.stringify(reply))
+process.exitCode = reply.ok ? 0 : 1
+`
+
+/** Points the worker at the fake CLI; returns the file its calls are logged to. */
+function useFakeOrca(dir: string): string {
+  const cli = path.join(dir, 'fake-orca.cjs')
+  fs.writeFileSync(cli, FAKE_ORCA, { mode: 0o755 })
+  const logFile = path.join(dir, 'orca-calls.log')
+  process.env.ORFLOW_ORCA_CLI = cli
+  process.env.ORFLOW_FAKE_LOG = logFile
+  return logFile
+}
+
+function cliCalls(logFile: string): string[][] {
+  if (!fs.existsSync(logFile)) return []
+  return fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as string[])
+}
+
+function hostWith(home: string) {
+  return mockHost({
+    results: {
+      'workspace.list': {
+        workspaces: [{ id: 'w1', kind: 'folder', name: 'proj', path: home, branch: null, hostId: 'local' }],
+        truncated: false
+      },
+      'workspace.readContext': { workspaceId: 'w1', branch: '', displayName: 'proj', terminals: [] },
+      'agent.launch': { terminalId: 't-cmd' },
+      'terminal.sendText': { accepted: true }
+    }
+  })
+}
+
+/** The dev-team template with changes to some nodes. */
+function templateWith(changes: Record<string, Record<string, unknown>>): string {
+  const g = JSON.parse(template) as { nodes: { id: string }[] }
+  for (const n of g.nodes) Object.assign(n, changes[n.id] ?? {})
+  return JSON.stringify(g)
+}
 
 test('tokenizes quotes and chained commands', () => {
   assert.deepEqual(tokenize(`a "b c" 'd e' f\\ g && h`), ['a', 'b c', 'd e', 'f g', '&', '&', 'h'])
@@ -39,17 +101,8 @@ test('outside any run, orchestration calls pass', () => {
 test('starts a run, launches the commander and enforces the graph', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'orflow-'))
   process.env.ORFLOW_HOME = home
-  const host = mockHost({
-    results: {
-      'workspace.list': {
-        workspaces: [{ id: 'w1', kind: 'folder', name: 'proj', path: home, branch: null, hostId: 'local' }],
-        truncated: false
-      },
-      'workspace.readContext': { workspaceId: 'w1', branch: '', displayName: 'proj', terminals: [] },
-      'agent.launch': { terminalId: 't-cmd' },
-      'terminal.sendText': { accepted: true }
-    }
-  })
+  useFakeOrca(home)
+  const host = hostWith(home)
   const worker = await mountWorker(main, { host })
   try {
   const { runId } = await worker.request('run.start', { goal: '加个功能', graphText: template })
@@ -136,6 +189,125 @@ test('starts a run, launches the commander and enforces the graph', async () => 
   assert.ok(host.callsOf('terminal.sendText').length >= 1)
 
   assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('reads Orca\'s new-tab agents and models, tolerating bad rows', () => {
+  assert.deepEqual(
+    parseInstalled({ agents: [{ id: 'claude', name: 'Claude', default: false }, { id: 'codex', default: true }, { id: 'claude' }, { name: 'no id' }, 7] }),
+    [
+      { id: 'claude', name: 'Claude', default: false },
+      { id: 'codex', name: 'codex', default: true }
+    ]
+  )
+  assert.deepEqual(parseInstalled(null), [])
+  const models = parseModels({
+    models: [
+      { id: 'default', label: 'Auto', isDefault: true, efforts: [] },
+      { id: 'grok', isDefault: false, efforts: [{ value: 'high', label: 'High' }, { label: 'no value' }], defaultEffort: 'high', description: 'd' }
+    ]
+  })
+  assert.deepEqual(models, [
+    { id: 'default', label: 'Auto', isDefault: true, efforts: [] },
+    { id: 'grok', label: 'grok', isDefault: false, efforts: [{ value: 'high', label: 'High' }], description: 'd', defaultEffort: 'high' }
+  ])
+})
+
+test('finds the orca CLI inside the app bundle', () => {
+  assert.equal(resolveOrcaCli({ ORFLOW_ORCA_CLI: '/x/orca' }, '/usr/bin/node'), '/x/orca')
+  assert.equal(resolveOrcaCli({}, '/no/such/Orca.app/Contents/MacOS/Orca'), 'orca')
+})
+
+test('a node\'s model and effort must be on the worker-start', () => {
+  const graph = parseGraph(templateWith({ planner: { model: 'claude-sonnet-5-5', effort: 'high' } }))
+  const run = createRun({ id: 'r1', graph, goal: 'g', workspaceId: 'w1', workspaceName: 'proj', workspacePath: '/tmp', now: 1 })
+  const ctx = {
+    runs: new Map([['r1', run]]),
+    terminalOwner: (t: string | undefined) => (t === 't-cmd' ? { runId: 'r1', nodeId: 'commander' } : undefined),
+    dispatchOwner: () => undefined,
+    readFile: () => undefined
+  }
+  const start = (extra: string) => `orca orchestration worker-start --agent claude ${extra} --spec "[orflow run=r1 node=planner] 干活"`
+  assert.ok(decideToolCall(start(''), 't-cmd', ctx).deny?.includes('--model claude-sonnet-5-5'))
+  assert.ok(decideToolCall(start('--model claude-opus-5-5 --effort high'), 't-cmd', ctx).deny?.includes('不是 claude-opus-5-5'))
+  assert.ok(decideToolCall(start('--model claude-sonnet-5-5'), 't-cmd', ctx).deny?.includes('--effort high'))
+  assert.equal(decideToolCall(start('--model claude-sonnet-5-5 --effort high'), 't-cmd', ctx).deny, undefined)
+})
+
+test('lists agents and models from Orca and launches the commander with its model', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'orflow-'))
+  process.env.ORFLOW_HOME = home
+  const logFile = useFakeOrca(home)
+  const host = hostWith(home)
+  const worker = await mountWorker(main, { host })
+  try {
+    const cat = await worker.request('agents.catalog')
+    assert.equal(cat.source, 'orca')
+    assert.deepEqual(cat.agents.map((a) => a.id), ['claude', 'codex'])
+    assert.equal(cat.agents.find((a) => a.default)?.id, 'codex')
+    const claude = await worker.request('agents.models', { agent: 'claude' })
+    assert.deepEqual(claude.models.map((m) => m.id), ['claude-opus-5-5', 'claude-sonnet-5-5'])
+    assert.equal(claude.models[0]!.isDefault, true)
+    assert.deepEqual(claude.models[1]!.efforts.map((e) => e.value), ['low', 'high'])
+    // An agent that takes no model at launch is not an error.
+    const teams = await worker.request('agents.models', { agent: 'claude-agent-teams' })
+    assert.deepEqual(teams, { models: [] })
+    // Answers are cached: asking again does not run the CLI again.
+    await worker.request('agents.models', { agent: 'claude' })
+    assert.equal(cliCalls(logFile).filter((a) => a[1] === 'models' && a.includes('claude')).length, 1)
+
+    // A commander with a model starts through the CLI, as a new agent tab would.
+    const graphText = templateWith({ commander: { model: 'claude-sonnet-5-5', effort: 'high' } })
+    const { runId } = await worker.request('run.start', { goal: '加个功能', graphText })
+    assert.equal(host.callsOf('agent.launch').length, 0)
+    const launch = cliCalls(logFile).find((a) => a[1] === 'launch')!
+    const flag = (name: string) => launch[launch.indexOf(name) + 1]
+    assert.equal(flag('--agent'), 'claude')
+    assert.equal(flag('--model'), 'claude-sonnet-5-5')
+    assert.equal(flag('--effort'), 'high')
+    assert.equal(flag('--surface'), 'terminal')
+    assert.equal(flag('--worktree'), `path:${home}`)
+    assert.ok(flag('--prompt')!.includes('plan.md'))
+    const { runs } = await worker.request('runs.list')
+    assert.equal(runs.find((r) => r.id === runId)!.commanderTerminalId, 't-cli')
+    const plan = fs.readFileSync(path.join(home, 'runs', runId, 'plan.md'), 'utf8')
+    assert.ok(plan.includes('--agent codex'))
+
+    // A commander agent the new-tab menu does not offer is refused before anything starts.
+    let refused = ''
+    try {
+      await worker.request('run.start', { goal: 'x', graphText: templateWith({ commander: { agent: 'cursor' } }) })
+    } catch (e) {
+      refused = (e as Error).message
+    }
+    assert.ok(refused.includes('不在 Orca 新标签页中可选的代理里'), refused)
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('without the orca CLI: built-in agents, and the commander starts on its default model', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'orflow-'))
+  process.env.ORFLOW_HOME = home
+  process.env.ORFLOW_ORCA_CLI = path.join(home, 'no-such-orca')
+  const host = hostWith(home)
+  const worker = await mountWorker(main, { host })
+  try {
+    const cat = await worker.request('agents.catalog')
+    assert.equal(cat.source, 'fallback')
+    assert.ok(cat.agents.some((a) => a.id === 'claude'))
+    assert.ok(cat.error?.includes('找不到 orca 命令'))
+    const graphText = templateWith({ commander: { model: 'claude-sonnet-5-5' } })
+    const { runId } = await worker.request('run.start', { goal: '加个功能', graphText })
+    assert.equal(host.callsOf('agent.launch').length, 1)
+    const { runs } = await worker.request('runs.list')
+    const run = runs.find((r) => r.id === runId)!
+    assert.equal(run.commanderTerminalId, 't-cmd')
+    assert.ok(run.log.some((l) => l.level === 'warn' && l.text.includes('未生效')))
   } finally {
     await worker.deactivate()
     fs.rmSync(home, { recursive: true, force: true })
