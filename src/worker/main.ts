@@ -7,7 +7,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import '../protocol'
-import type { FlowFile, WorkspaceRow } from '../protocol'
+import type { AgentOption, FlowFile, WorkspaceRow } from '../protocol'
 import { compilePlan, kickoffPrompt } from '../shared/compile'
 import {
   type AgentState,
@@ -24,7 +24,8 @@ import {
   statusText,
   type Verdict
 } from '../shared/engine'
-import { commanderOf, displayName, nodeById, parseGraph, validateGraph } from '../shared/schema'
+import { AGENT_IDS, commanderOf, displayName, nodeById, parseGraph, validateGraph } from '../shared/schema'
+import { createCatalog, CliMissingError, launchAgentViaCli, OrcaCliError } from './catalog'
 import { CLI_SOURCE } from './cli'
 import { decideToolCall, dispatchIdFrom, findMarker, parseOrchestrationCalls, type Who } from './enforce'
 
@@ -65,6 +66,7 @@ function commandText(input: JsonValue | undefined): string | undefined {
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const home = orflowHome()
   const runs = new Map<string, Run>()
+  const catalog = createCatalog()
   /** Dispatches tool.before approved, waiting for the worker's prompt or the receipt. */
   const approved = new Map<string, { verdict: Extract<Verdict, { ok: true }>; at: number }>()
 
@@ -266,6 +268,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const errors = validateGraph(graph).filter((i) => i.level === 'error')
     if (errors.length) fail('invalid_params', `流程图有错误：${errors.map((i) => i.message).join('；')}`)
     const commander = commanderOf(graph)!
+    const commanderAgent = commander.agent || 'claude'
+    // Best effort: when Orca cannot be asked, launching still reports a bad agent.
+    const offered = await catalog.agents().catch((): AgentOption[] | null => null)
+    const offeredIds = offered ? new Set(offered.map((a) => a.id)) : null
+    if (offeredIds && !offeredIds.has(commanderAgent)) {
+      fail('invalid_params', `指挥官的代理 ${commanderAgent} 不在 Orca 新标签页中可选的代理里，请在画布里换一个`)
+    }
     const workspaces = await listWorkspaces()
     const ws = input.workspaceId ? workspaces.find((w) => w.id === input.workspaceId) : workspaces.find((w) => w.focused)
     if (!ws) fail('invalid_params', '找不到要运行的工作区：请先在 Orca 里打开一个工作区')
@@ -282,15 +291,33 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const run = createRun({ id: runId, graph, goal, workspaceId: ws.id, workspaceName: ws.name, workspacePath: ws.path, now })
     runs.set(runId, run)
+    if (offeredIds) {
+      for (const n of graph.nodes) {
+        if (n.type === 'agent' && n.agent && !offeredIds.has(n.agent)) {
+          log(run, 'warn', `${displayName(n)} 的代理 ${n.agent} 不在 Orca 新标签页中可选的代理里，派活时可能失败`, now)
+        }
+      }
+    }
     try {
-      const launched = await orca.host.call('agent.launch', {
-        workspaceId: ws.id,
-        agent: commander.agent || 'claude',
-        prompt: kickoffPrompt(compileInput)
-      })
-      run.commanderTerminalId = launched.terminalId
-      run.nodes[commander.id] = { ...run.nodes[commander.id]!, terminalId: launched.terminalId }
-      log(run, 'info', `指挥官（${commander.agent || 'claude'}）已在 ${ws.name} 启动`, Date.now())
+      const prompt = kickoffPrompt(compileInput)
+      const hostLaunch = async () => (await orca.host.call('agent.launch', { workspaceId: ws.id, agent: commanderAgent, prompt })).terminalId
+      let terminalId: string
+      if (commander.model) {
+        // The host's agent.launch takes no model; the CLI launches the way a new agent tab does.
+        try {
+          terminalId = await launchAgentViaCli({ agent: commanderAgent, model: commander.model, effort: commander.effort, workspacePath: ws.path, prompt })
+        } catch (e) {
+          if (!(e instanceof CliMissingError)) throw e
+          log(run, 'warn', `${e.message}，指挥官改用默认模型启动，模型 ${commander.model} 未生效`, Date.now())
+          terminalId = await hostLaunch()
+        }
+      } else {
+        terminalId = await hostLaunch()
+      }
+      run.commanderTerminalId = terminalId
+      run.nodes[commander.id] = { ...run.nodes[commander.id]!, terminalId }
+      const how = commander.model ? ` / ${commander.model}${commander.effort ? ` · ${commander.effort}` : ''}` : ''
+      log(run, 'info', `指挥官（${commanderAgent}${how}）已在 ${ws.name} 启动`, Date.now())
     } catch (e) {
       finish(run, 'stopped', undefined, Date.now())
       log(run, 'warn', `启动指挥官失败：${String(e)}`, Date.now())
@@ -409,6 +436,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('runs.list', () => ({ runs: plain(byRecent()) }))
   orca.panels.handle('runs.forGraph', ({ graphId }) => ({ run: plain(byRecent().find((r) => r.graph.id === graphId) ?? null) }))
   orca.panels.handle('workspaces.list', async () => ({ workspaces: await listWorkspaces() }))
+  orca.panels.handle('agents.catalog', async () => {
+    try {
+      return { agents: await catalog.agents(), source: 'orca' as const }
+    } catch (e) {
+      const agents = AGENT_IDS.map((id) => ({ id, name: id, default: id === 'claude' }))
+      return { agents, source: 'fallback' as const, error: (e as Error).message }
+    }
+  })
+  orca.panels.handle('agents.models', async ({ agent }) => {
+    try {
+      return { models: await catalog.models(agent) }
+    } catch (e) {
+      // Not a failure: this agent starts with the model from its own config.
+      if (e instanceof OrcaCliError && e.code === 'capability_unsupported') return { models: [] }
+      return { models: [], error: (e as Error).message }
+    }
+  })
   orca.panels.handle('flows.list', async ({ workspaceId }) => {
     const ws = (await listWorkspaces()).find((w) => w.id === workspaceId)
     return { files: ws ? findFlows(ws.path) : [] }

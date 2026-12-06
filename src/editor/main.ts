@@ -1,9 +1,10 @@
 // The .orflow canvas: drag nodes, draw arrows from a node's port, edit everything in the
 // inspector, see a run's live status, and start a run. Plain DOM + SVG, no libraries.
-import '../protocol'
+import type { AgentOption, ModelOption } from '../protocol'
 import type { Run } from '../shared/engine'
 import {
   AGENT_IDS,
+  type CommanderNode,
   type Condition,
   displayName,
   type Edge,
@@ -98,6 +99,18 @@ const undoStack: string[] = []
 const redoStack: string[] = []
 const sizes = new Map<string, { w: number; h: number }>()
 
+/** The agents Orca's new-tab menu offers; null until the worker answers. */
+type AgentCatalog = { agents: AgentOption[]; source: 'orca' | 'fallback'; error?: string }
+let catalog: AgentCatalog | null = null
+/** Each agent's models, as Orca's new tab lists them; a promise while loading. */
+type ModelList = { models: ModelOption[]; error?: string }
+const modelLists = new Map<string, ModelList | Promise<ModelList>>()
+
+function validate(): Issue[] {
+  if (!graph) return []
+  return validateGraph(graph, catalog?.source === 'orca' ? { installedAgents: catalog.agents.map((a) => a.id) } : {})
+}
+
 function ensureId(): void {
   if (graph && (!graph.id || graph.id === 'template')) {
     graph.id = newId('flow')
@@ -122,7 +135,7 @@ function snapshot(): void {
 
 function commit(): void {
   commitSilently()
-  issues = graph ? validateGraph(graph) : []
+  issues = validate()
   renderIssues()
   renderToolbarStatus()
 }
@@ -151,7 +164,7 @@ session.onReplace((value) => {
   if (graph && selection && !(selection.kind === 'node' ? nodeById(graph, selection.id) : graph.edges.find((e) => e.id === selection!.id))) {
     selection = null
   }
-  issues = graph ? validateGraph(graph) : []
+  issues = validate()
   renderAll()
   void loadRun()
 })
@@ -237,9 +250,8 @@ function renderNodes(): void {
     card.style.top = `${n.y}px`
     card.style.borderLeftColor = meta.color
     if (n.type === 'agent' || n.type === 'commander') {
-      const agent = n.agent
       const extra = n.type === 'agent' && n.workspace === 'new-child' ? ' · 独立 worktree' : ''
-      card.append(el('div', { class: `agent${agent ? '' : ' missing'}`, text: agent ? `代理：${agent}${n.model ? ` / ${n.model}` : ''}${extra}` : '代理：未指定' }))
+      card.append(el('div', { class: `agent${n.agent ? '' : ' missing'}`, text: n.agent ? `代理：${agentSummary(n)}${extra}` : '代理：未指定' }))
     }
     if (n.type === 'decision' && n.question) card.append(el('div', { class: 'desc', text: `？${n.question}` }))
     if (n.type === 'gate') {
@@ -531,10 +543,13 @@ function field(
   return el('div', { class: 'field' }, el('label', { text: label }), input)
 }
 
-function selectField(label: string, value: string, options: [string, string][], onValue: (v: string) => void): HTMLElement {
+/** Options are [value, label] or [value, label, tooltip]. */
+type Option = [string, string] | [string, string, string]
+
+function selectField(label: string, value: string, options: Option[], onValue: (v: string) => void, opts: { disabled?: boolean } = {}): HTMLElement {
   const s = el('select')
-  for (const [v, l] of options) s.append(el('option', { value: v, text: l, selected: v === value }))
-  s.disabled = session.readOnly
+  for (const [v, l, title] of options) s.append(el('option', { value: v, text: l, title, selected: v === value }))
+  s.disabled = session.readOnly || !!opts.disabled
   s.addEventListener('change', () => {
     snapshot()
     onValue(s.value)
@@ -549,10 +564,6 @@ function button(text: string, onClick: () => void, cls = 'btn'): HTMLButtonEleme
   b.addEventListener('click', onClick)
   return b
 }
-
-const agentList = el('datalist', { id: 'agents' })
-for (const a of AGENT_IDS) agentList.append(el('option', { value: a }))
-document.body.append(agentList)
 
 function renderInspector(): void {
   inspector.textContent = ''
@@ -628,15 +639,7 @@ function renderInspector(): void {
     field('名称', n.name, (v) => (n.name = v)),
     field('功能介绍（手写）', n.description, (v) => (n.description = v), { multiline: true, rows: 4, placeholder: '用自己的话写这个节点负责什么' })
   )
-  if (n.type === 'commander' || n.type === 'agent') {
-    inspector.append(
-      field('代理', n.agent ?? '', (v) => (n.agent = v.trim() || (n.type === 'commander' ? 'claude' : undefined)), {
-        list: 'agents',
-        placeholder: n.type === 'agent' ? '未指定，可以稍后再选' : 'claude'
-      }),
-      field('模型（可选）', n.model ?? '', (v) => (n.model = v.trim() || undefined), { placeholder: '例如 claude-opus-5-5，留空用默认' })
-    )
-  }
+  if (n.type === 'commander' || n.type === 'agent') inspector.append(agentFields(n))
   if (n.type === 'commander') {
     inspector.append(field('附加指令', n.instructions ?? '', (v) => (n.instructions = v || undefined), { multiline: true, placeholder: '给指挥官的额外要求' }))
   }
@@ -660,6 +663,183 @@ function renderInspector(): void {
 }
 
 type AgentNode = Extract<FlowNode, { type: 'agent' }>
+type Talker = AgentNode | CommanderNode
+
+// ---------- agent, model and effort: as Orca's new tab picks them ---------------------------------
+async function loadCatalog(): Promise<void> {
+  try {
+    catalog = await orca.plugin.request('agents.catalog', undefined, { timeoutMs: 20000 })
+  } catch (e) {
+    const agents = AGENT_IDS.map((id) => ({ id, name: id, default: id === 'claude' }))
+    catalog = { agents, source: 'fallback', error: (e as Error).message }
+  }
+  issues = validate()
+  renderIssues()
+  renderToolbarStatus()
+  renderNodes()
+  renderEdges()
+  refreshAgentFields()
+}
+
+/** An agent's model list when it is loaded; otherwise starts loading it (when `load`) and gives null. */
+function modelsFor(agent: string, load = true): ModelList | null {
+  const cached = modelLists.get(agent)
+  if (cached && !(cached instanceof Promise)) return cached
+  if (cached || !load) return null
+  const pending = orca.plugin
+    .request('agents.models', { agent }, { timeoutMs: 100000 })
+    .catch((e): ModelList => ({ models: [], error: (e as Error).message }))
+    .then((list) => {
+      modelLists.set(agent, list)
+      renderNodes()
+      renderEdges()
+      refreshAgentFields()
+      return list
+    })
+  modelLists.set(agent, pending)
+  return null
+}
+
+/** Re-renders only the agent fields, so text being typed elsewhere in the inspector keeps focus. */
+function refreshAgentFields(): void {
+  const box = inspector.querySelector('.agent-fields')
+  const n = graph && selection?.kind === 'node' ? nodeById(graph, selection.id) : undefined
+  if (box && n && (n.type === 'agent' || n.type === 'commander')) box.replaceWith(agentFields(n))
+}
+
+/** "Claude / Sonnet 5.5 · High", with names when they are known. */
+function agentSummary(n: Talker): string {
+  if (!n.agent) return '未指定'
+  const name = catalog?.agents.find((a) => a.id === n.agent)?.name ?? n.agent
+  if (!n.model) return name
+  const model = modelsFor(n.agent, false)?.models.find((m) => m.id === n.model)
+  const effort = n.effort ? ` · ${model?.efforts.find((e) => e.value === n.effort)?.label ?? n.effort}` : ''
+  return `${name} / ${model?.label ?? n.model}${effort}`
+}
+
+/**
+ * Keeps model and effort consistent with what the agent offers: an effort the model lacks is
+ * dropped, `--effort` needs `--model` (so the default model is written out), and the default
+ * model alone is left unset, which means "the agent's default".
+ */
+function normalizeModel(n: Talker, models: ModelOption[]): void {
+  const def = models.find((m) => m.isDefault)
+  const active = n.model ? models.find((m) => m.id === n.model) : def
+  if (n.effort && active && !active.efforts.some((e) => e.value === n.effort)) n.effort = undefined
+  if (n.effort && !n.model && def) n.model = def.id
+  if (!n.effort && def && n.model === def.id) n.model = undefined
+}
+
+function help(text: string): HTMLElement {
+  return el('div', { class: 'help', text })
+}
+
+function agentFields(n: Talker): HTMLElement {
+  const box = el('div', { class: 'agent-fields' })
+  const offered = catalog?.agents ?? []
+
+  // Agent: what Orca's new-tab menu offers.
+  const agentOpts: Option[] = []
+  if (!catalog) {
+    agentOpts.push([n.agent ?? '', n.agent ?? '正在读取 Orca 新标签页中可选的代理…'])
+  } else {
+    if (n.type === 'agent') agentOpts.push(['', '未指定（稍后再选）'])
+    for (const a of offered) agentOpts.push([a.id, a.default ? `${a.name} · 默认` : a.name, a.id])
+    if (n.agent && !offered.some((a) => a.id === n.agent)) agentOpts.push([n.agent, `${n.agent}（不在新标签页可选的代理里）`])
+  }
+  box.append(
+    selectField(
+      '代理',
+      n.agent ?? '',
+      agentOpts,
+      (v) => {
+        if ((n.agent ?? '') === v) return
+        n.agent = v || (n.type === 'commander' ? 'claude' : undefined)
+        // Models belong to an agent: pick again for the new one.
+        n.model = undefined
+        n.effort = undefined
+      },
+      { disabled: !catalog }
+    )
+  )
+  if (catalog?.source === 'fallback') box.append(help(`读不到 Orca 新标签页中可选的代理：${catalog.error ?? '未知原因'}，暂用内置列表。`))
+
+  // Model: only once an agent is chosen.
+  if (!n.agent) {
+    box.append(selectField('模型', '', [['', '先选代理']], () => {}, { disabled: true }))
+    return box
+  }
+  if (catalog?.source === 'fallback') {
+    box.append(field('模型（可选）', n.model ?? '', (v) => (n.model = v.trim() || undefined), { placeholder: '模型 id，留空用代理默认' }))
+    return box
+  }
+  const agentName = offered.find((a) => a.id === n.agent)?.name ?? n.agent
+  const list = modelsFor(n.agent)
+  if (!list) {
+    box.append(selectField('模型', '', [['', '正在读取模型…']], () => {}, { disabled: true }))
+    return box
+  }
+  if (list.models.length === 0) {
+    box.append(
+      help(list.error ? `读不到 ${agentName} 的模型列表：${list.error}。启动时用它自己的配置。` : `${agentName} 不支持启动时选模型，会用它自己的配置。`)
+    )
+    const row = el('div', { class: 'row' })
+    if (list.error) {
+      const agent = n.agent
+      const retry = el('button', { class: 'btn', text: '重试' })
+      retry.addEventListener('click', () => {
+        modelLists.delete(agent)
+        refreshAgentFields()
+      })
+      row.append(retry)
+    }
+    if (n.model) {
+      row.append(
+        button(`清除已存的模型 ${n.model}`, () => {
+          snapshot()
+          n.model = undefined
+          n.effort = undefined
+          commit()
+          renderAll()
+        })
+      )
+    }
+    if (row.childElementCount) box.append(row)
+    return box
+  }
+  const models = list.models
+  const def = models.find((m) => m.isDefault)
+  // The default model's row means "no --model": the agent starts as a plain new tab would.
+  const modelOpts: Option[] = []
+  if (!def) modelOpts.push(['', '默认（代理自身配置）'])
+  for (const m of models) {
+    const tip = [m.id, m.description].filter(Boolean).join(' · ')
+    modelOpts.push(m.isDefault ? ['', `${m.label}（默认）`, tip] : [m.id, m.label, tip])
+  }
+  if (n.model && !models.some((m) => m.id === n.model)) modelOpts.push([n.model, `${n.model}（不在列表中）`])
+  box.append(
+    selectField('模型', !n.model || n.model === def?.id ? '' : n.model, modelOpts, (v) => {
+      n.model = v || undefined
+      normalizeModel(n, models)
+    })
+  )
+
+  // Effort: what the chosen (or default) model offers.
+  const active = n.model ? models.find((m) => m.id === n.model) : def
+  if (active && active.efforts.length > 0) {
+    const defLabel = active.efforts.find((e) => e.value === active.defaultEffort)?.label ?? active.defaultEffort
+    const effortOpts: Option[] = [['', defLabel ? `默认（${defLabel}）` : '默认']]
+    for (const e of active.efforts) effortOpts.push([e.value, e.label])
+    if (n.effort && !active.efforts.some((e) => e.value === n.effort)) effortOpts.push([n.effort, `${n.effort}（不在列表中）`])
+    box.append(
+      selectField('推理强度', n.effort ?? '', effortOpts, (v) => {
+        n.effort = v || undefined
+        normalizeModel(n, models)
+      })
+    )
+  }
+  return box
+}
 
 function renderGate(n: GateNode): void {
   const g = graph!
@@ -883,7 +1063,7 @@ orca.plugin.on('run.removed', ({ runId }) => {
 })
 
 // ---------- boot ------------------------------------------------------------------------------------
-issues = graph ? validateGraph(graph) : []
+issues = validate()
 applyView()
 renderAll()
 ensureId()
@@ -892,3 +1072,4 @@ requestAnimationFrame(() => {
   renderEdges()
 })
 void loadRun()
+void loadCatalog()

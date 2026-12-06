@@ -116,7 +116,8 @@ function nodeTable(run: Run) {
     .filter((n) => n.type === 'agent' || n.type === 'commander')
     .map((n) => {
       const r = run.nodes[n.id]
-      const agent = 'agent' in n ? (n.agent ?? '未指定') : ''
+      const model = 'model' in n && n.model ? ` / ${n.model}${n.effort ? ` · ${n.effort}` : ''}` : ''
+      const agent = 'agent' in n ? (n.agent ? `${n.agent}${model}` : '未指定') : ''
       const state = r?.agentState === 'blocked' || r?.agentState === 'waiting' ? '需要人工' : r?.agentState === 'working' ? '工作中' : ''
       return {
         key: n.id,

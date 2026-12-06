@@ -40,7 +40,11 @@ function workerStartCommand(node: AgentNode, specFile: string): string {
     `--worktree ${node.workspace === 'new-child' ? 'new-child' : 'current'}`
   ]
   if (node.workspace === 'new-child') parts.push(`--name orflow-${node.id.replace(/[^\w-]/g, '-')}`)
-  if (node.model) parts.push(`--model ${node.model}`)
+  if (node.model) {
+    parts.push(`--model ${node.model}`)
+    // --effort is only valid together with --model.
+    if (node.effort) parts.push(`--effort ${node.effort}`)
+  }
   parts.push(`--task-title "${displayName(node).replace(/"/g, "'")}"`)
   parts.push(`--spec-file ${specFile}`, '--json')
   return parts.join(' ')
@@ -82,7 +86,8 @@ function describeNode(graph: Graph, n: FlowNode, input: CompileInput): string[] 
   if (n.description.trim()) lines.push(`功能介绍：${n.description.trim()}`)
   switch (n.type) {
     case 'agent': {
-      lines.push(`- 代理：${n.agent || '未指定（派活前先问用户）'}${n.model ? `，模型：${n.model}` : ''}，工作区：${n.workspace === 'new-child' ? '独立子 worktree' : '当前工作区'}`)
+      const model = n.model ? `，模型：${n.model}${n.effort ? `，推理强度：${n.effort}` : ''}` : ''
+      lines.push(`- 代理：${n.agent || '未指定（派活前先问用户）'}${model}，工作区：${n.workspace === 'new-child' ? '独立子 worktree' : '当前工作区'}`)
       if (n.role.trim()) lines.push(`- 角色/任务说明：${n.role.trim()}`)
       if (n.output.trim()) lines.push(`- 输出要求：${n.output.trim()}`)
       const t = talkTargets(graph, n.id)

@@ -160,6 +160,26 @@ test('the plan names every agent with its marker and command', () => {
   assert.ok(plan.includes('循环'))
 })
 
+test('the plan passes a node\'s model and effort to worker-start', () => {
+  const g = graph()
+  Object.assign(g.nodes.find((n) => n.id === 'be')!, { model: 'gpt-6.2-sol', effort: 'high' })
+  Object.assign(g.nodes.find((n) => n.id === 'fe')!, { effort: 'low' })
+  const plan = compilePlan({ graph: g, goal: 'g', runId: 'r1', cli: 'orflow', planPath: '/tmp/p.md' })
+  assert.ok(plan.includes('--agent codex --worktree new-child --name orflow-be --model gpt-6.2-sol --effort high'))
+  assert.ok(plan.includes('模型：gpt-6.2-sol，推理强度：high'))
+  // An effort without a model is never passed: --effort needs --model.
+  assert.ok(!plan.includes('--effort low'))
+})
+
+test('agents Orca\'s new tab does not offer are flagged', () => {
+  const g = graph()
+  assert.deepEqual(validateGraph(g, { installedAgents: ['claude', 'codex'] }), [])
+  const issues = validateGraph(g, { installedAgents: ['claude'] })
+  assert.equal(issues.length, 1)
+  assert.equal(issues[0]!.nodeId, 'be')
+  assert.ok(issues[0]!.message.includes('不在 Orca 新标签页中可选的代理里'))
+})
+
 test('the editor merge keeps both sides’ node edits by id', () => {
   const base = graph()
   const outside = graph()
